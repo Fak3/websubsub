@@ -14,6 +14,7 @@ from requests.exceptions import ConnectionError
 from rest_framework import status
 
 from ..models import Subscription
+from .retries import retries_left
 
 logger = logging.getLogger('websubsub.tasks.unsubscribe')
 
@@ -52,7 +53,7 @@ def unsubscribe(*, pk):
             logger.error(str(e))
         else:
             logger.exception(e)
-        left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
+        left = retries_left(settings.WEBSUBSUB_MAX_CONNECT_RETRIES, ssn.connerror_count)
         logger.error(f'While unsubscribing {ssn.pk} failed to connect to hub. Retries left: {left}')
         return
     else:
@@ -74,7 +75,7 @@ def unsubscribe(*, pk):
         ssn.unsubscribe_status = 'huberror'
         ssn.huberror_count += 1
         ssn.save()
-        left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
+        left = retries_left(settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES, ssn.huberror_count)
         logger.error(f'Subscription {ssn.pk} got hub error {rr.status_code}. Retries left: {left}')
         return
 

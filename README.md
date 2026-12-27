@@ -128,6 +128,10 @@ _WEBSUBSUB_AUTOFIX_URLS_ - If `True`, then `websubsub.tasks.subscribe()` task wi
 
 _WEBSUBSUB_DEFAULT_HUB_URL_
 
+Set any of the following retry limits to `None` to retry indefinitely for that
+failure type. The default is `2` for each. Set a limit to `0` to disable those
+retries. The periodic task schedule and verification wait time still apply.
+
 _WEBSUBSUB_MAX_CONNECT_RETRIES_
 
 _WEBSUBSUB_MAX_HUB_ERROR_RETRIES_
