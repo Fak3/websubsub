@@ -117,8 +117,10 @@ def subscribe(*, pk):
             logger.error(str(e))
         else:
             logger.exception(e)
-        limit = settings.WEBSUBSUB_MAX_CONNECT_RETRIES
-        left = 'unlimited' if limit is None else max(0, limit - ssn.connerror_count)
+        if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is None:
+            left = 'unlimited'
+        else:
+            left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
         logger.error(f'Subscription {ssn.pk} failed to connect to hub '
                      f'{ssn.hub_url}. Retries left: {left}')
         return
@@ -144,8 +146,10 @@ def subscribe(*, pk):
         ssn.subscribe_status = 'huberror'
         ssn.huberror_count += 1
         ssn.save()
-        limit = settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES
-        left = 'unlimited' if limit is None else max(0, limit - ssn.huberror_count)
+        if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is None:
+            left = 'unlimited'
+        else:
+            left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
         logger.error(f'Subscription {ssn.pk} got hub error {response.status_code}. Retries left: {left}')
         return
 

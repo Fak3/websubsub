@@ -27,41 +27,34 @@ def retry_failed():
     """
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
 
-    connect_limit = {}
-    if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is not None:
-        connect_limit['connerror_count__lt'] = settings.WEBSUBSUB_MAX_CONNECT_RETRIES
-
-    hub_limit = {}
-    if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is not None:
-        hub_limit['huberror_count__lt'] = settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES
-
-    # TODO: split this setting for error/timeout counters?
-    verify_limit = {}
-    timeout_limit = {}
-    if settings.WEBSUBSUB_MAX_VERIFY_RETRIES is not None:
-        verify_limit['verifyerror_count__lt'] = settings.WEBSUBSUB_MAX_VERIFY_RETRIES
-        timeout_limit['verifytimeout_count__lt'] = settings.WEBSUBSUB_MAX_VERIFY_RETRIES
-
     #-----------------
     # Subscribe errors
     #-----------------
     verify_timeout = Q(**{
         'subscribe_attempt_time__lt': now() - waittime,
-        'subscribe_status': 'verifying',
-        **timeout_limit
+        'subscribe_status': 'verifying'
     })
+    # TODO: split this setting for error/timeout counters?
+    if settings.WEBSUBSUB_MAX_VERIFY_RETRIES is not None:
+        verify_timeout &= Q(verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES)
+
     connerror = Q(**{
-        'subscribe_status': 'connerror',
-        **connect_limit
+        'subscribe_status': 'connerror'
     })
+    if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is not None:
+        connerror &= Q(connerror_count__lt=settings.WEBSUBSUB_MAX_CONNECT_RETRIES)
+
     huberror = Q(**{
-        'subscribe_status': 'huberror',
-        **hub_limit
+        'subscribe_status': 'huberror'
     })
+    if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is not None:
+        huberror &= Q(huberror_count__lt=settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES)
+
     verifyerror = Q(**{
-        'subscribe_status': 'verifyerror',
-        **verify_limit
+        'subscribe_status': 'verifyerror'
     })
+    if settings.WEBSUBSUB_MAX_VERIFY_RETRIES is not None:
+        verifyerror &= Q(verifyerror_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES)
 
     if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is not None:
         max_reached = Subscription.objects.filter(**{
@@ -92,21 +85,29 @@ def retry_failed():
     #------------------
     verify_timeout = Q(**{
         'unsubscribe_attempt_time__lt': now() - waittime,
-        'unsubscribe_status': 'verifying',
-        **timeout_limit
+        'unsubscribe_status': 'verifying'
     })
+    # TODO: split this setting for error/timeout counters?
+    if settings.WEBSUBSUB_MAX_VERIFY_RETRIES is not None:
+        verify_timeout &= Q(verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES)
+
     connerror = Q(**{
-        'unsubscribe_status': 'connerror',
-        **connect_limit
+        'unsubscribe_status': 'connerror'
     })
+    if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is not None:
+        connerror &= Q(connerror_count__lt=settings.WEBSUBSUB_MAX_CONNECT_RETRIES)
+
     huberror = Q(**{
-        'unsubscribe_status': 'huberror',
-        **hub_limit
+        'unsubscribe_status': 'huberror'
     })
+    if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is not None:
+        huberror &= Q(huberror_count__lt=settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES)
+
     verifyerror = Q(**{
-        'unsubscribe_status': 'verifyerror',
-        **verify_limit
+        'unsubscribe_status': 'verifyerror'
     })
+    if settings.WEBSUBSUB_MAX_VERIFY_RETRIES is not None:
+        verifyerror &= Q(verifyerror_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES)
 
     errors = verify_timeout | connerror | huberror | verifyerror
 
