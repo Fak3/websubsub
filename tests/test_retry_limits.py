@@ -4,6 +4,7 @@ from unittest.mock import call, patch
 import responses
 from django.test import override_settings
 from django.utils.timezone import now
+from model_mommy.mommy import make
 from requests.exceptions import ConnectionError
 
 from websubsub.models import Subscription
@@ -13,28 +14,41 @@ from .base import BaseTestCase
 
 
 class RetryLimitTests(BaseTestCase):
-    def create(self, topic, status, count, unsub=False, age=300):
-        attempt = now() - timedelta(seconds=age)
-        return Subscription.objects.create(
-            topic=topic, hub_url='https://hub.example', callback_urlname='wscallback',
-            subscribe_status=status, unsubscribe_status=status if unsub else None,
-            subscribe_attempt_time=attempt, unsubscribe_attempt_time=attempt,
-            connerror_count=count, huberror_count=count,
-            verifyerror_count=count, verifytimeout_count=count,
-        )
-
     @override_settings(WEBSUBSUB_MAX_CONNECT_RETRIES=None,
                        WEBSUBSUB_MAX_HUB_ERROR_RETRIES=None,
                        WEBSUBSUB_MAX_VERIFY_RETRIES=None)
     def test_unlimited_retries_respect_status_and_timeout(self):
         # GIVEN unlimited retries for every failure type
         statuses = ['connerror', 'huberror', 'verifyerror', 'verifying']
-        subscriptions = [self.create(s, s, 100) for s in statuses]
-        cancellations = [self.create('cancel-' + s, s, 100, unsub=True) for s in statuses]
+        expired = now() - timedelta(seconds=300)
+        subscriptions = make(Subscription,
+            _quantity=len(statuses),
+            subscribe_status=iter(statuses),
+            subscribe_attempt_time=expired,
+            connerror_count=100,
+            huberror_count=100,
+            verifyerror_count=100,
+            verifytimeout_count=100
+        )
+        cancellations = make(Subscription,
+            _quantity=len(statuses),
+            subscribe_status=iter(statuses),
+            unsubscribe_status=iter(statuses),
+            subscribe_attempt_time=expired,
+            unsubscribe_attempt_time=expired,
+            connerror_count=100,
+            huberror_count=100,
+            verifyerror_count=100,
+            verifytimeout_count=100
+        )
 
         # AND a recent attempt and a verified subscription
-        self.create('recent', 'verifying', 100, age=1)
-        self.create('done', 'verified', 100)
+        make(Subscription,
+            subscribe_status='verifying',
+            subscribe_attempt_time=now() - timedelta(seconds=1),
+            verifytimeout_count=100
+        )
+        make(Subscription, subscribe_status='verified')
 
         # WHEN the periodic task checks for failed attempts
         with patch.object(subscribe, 'delay') as sub, patch.object(unsubscribe, 'delay') as unsub:
@@ -51,12 +65,16 @@ class RetryLimitTests(BaseTestCase):
                        WEBSUBSUB_MAX_VERIFY_RETRIES=None)
     def test_independent_limits(self):
         # GIVEN a connection limit of two and no hub error retries
-        allowed = self.create('below', 'connerror', 1)
-        self.create('at-limit', 'connerror', 2)
-        self.create('disabled', 'huberror', 0)
+        allowed = make(Subscription, subscribe_status='connerror', connerror_count=1)
+        make(Subscription, subscribe_status='connerror', connerror_count=2)
+        make(Subscription, subscribe_status='huberror', huberror_count=0)
 
         # AND an unlimited verification retry for a cancellation
-        unlimited = self.create('unlimited', 'verifyerror', 100, unsub=True)
+        unlimited = make(Subscription,
+            subscribe_status='verifyerror',
+            unsubscribe_status='verifyerror',
+            verifyerror_count=100
+        )
 
         # WHEN the periodic task checks for failed attempts
         with patch.object(subscribe, 'delay') as sub, patch.object(unsubscribe, 'delay') as unsub:
@@ -71,8 +89,20 @@ class RetryLimitTests(BaseTestCase):
     @override_settings(WEBSUBSUB_MAX_VERIFY_RETRIES=1)
     def test_verification_timeout_stops_at_limit(self):
         # GIVEN a subscription and a cancellation that timed out with one retry allowed
-        sub = self.create('subscribe', 'verifying', 0)
-        unsub = self.create('unsubscribe', 'verifying', 0, unsub=True)
+        expired = now() - timedelta(seconds=300)
+        sub = make(Subscription,
+            hub_url='https://hub.example',
+            callback_urlname='wscallback',
+            subscribe_status='verifying',
+            subscribe_attempt_time=expired
+        )
+        unsub = make(Subscription,
+            hub_url='https://hub.example',
+            subscribe_status='verifying',
+            unsubscribe_status='verifying',
+            subscribe_attempt_time=expired,
+            unsubscribe_attempt_time=expired
+        )
 
         # AND a hub that accepts both retries without confirming them
         responses.add('POST', 'https://hub.example/', status=202)
@@ -85,7 +115,6 @@ class RetryLimitTests(BaseTestCase):
         for ssn in (sub, unsub):
             ssn.refresh_from_db()
             self.assertEqual(ssn.verifytimeout_count, 1)
-
 
         # WHEN both retries time out and the periodic task runs again
         expired = now() - timedelta(seconds=300)
@@ -100,8 +129,20 @@ class RetryLimitTests(BaseTestCase):
                        WEBSUBSUB_MAX_HUB_ERROR_RETRIES=None)
     def test_unlimited_retries_in_error_logs(self):
         # GIVEN unlimited connection and hub error retries for both tasks
-        sub = self.create('subscribe', 'connerror', 100)
-        unsub = self.create('unsubscribe', 'connerror', 100, unsub=True)
+        sub = make(Subscription,
+            hub_url='https://hub.example',
+            callback_urlname='wscallback',
+            subscribe_status='connerror',
+            connerror_count=100,
+            huberror_count=100
+        )
+        unsub = make(Subscription,
+            hub_url='https://hub.example',
+            subscribe_status='connerror',
+            unsubscribe_status='connerror',
+            connerror_count=100,
+            huberror_count=100
+        )
         for task, ssn in ((subscribe, sub), (unsubscribe, unsub)):
             # WHEN a connection error is followed by a hub error
             responses.add('POST', 'https://hub.example/', body=ConnectionError('offline'))
