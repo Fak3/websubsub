@@ -36,9 +36,6 @@ def unsubscribe(*, pk):
         )
         return
 
-    if ssn.unsubscribe_status == 'verifying':
-        ssn.verifytimeout_count += 1
-
     data = {
         'hub.mode': 'unsubscribe',
         'hub.topic': ssn.topic,
