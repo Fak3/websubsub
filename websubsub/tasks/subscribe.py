@@ -98,6 +98,9 @@ def subscribe(*, pk):
     
     ssn.callback_url = fullurl
     
+    if ssn.subscribe_status == 'verifying':
+        ssn.verifytimeout_count += 1
+
     data = {
         'hub.mode': 'subscribe',
         'hub.topic': ssn.topic,
