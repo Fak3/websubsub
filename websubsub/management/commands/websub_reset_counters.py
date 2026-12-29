@@ -2,7 +2,6 @@ import logging
 from django.apps import apps
 from django.conf import settings
 from django.core.management.base import BaseCommand
-from django.db.models import Case, When
 from django.urls import resolve, Resolver404
 
 from websubsub.models import Subscription
@@ -22,11 +21,7 @@ class Command(BaseCommand):
             huberror_count = 0,
             verifytimeout_count = 0,
             verifyerror_count = 0,
-            # Keep requests deferred by a hub visible to retry_failed().
-            next_retry_time = Case(
-                When(unsubscribe_status='requesting', then='next_retry_time'),
-                When(unsubscribe_status=None, subscribe_status='requesting', then='next_retry_time')
-            ),
+            next_retry_time = None,
             retry_delay = 0,
             retry_queued_at = None,
             subscribe_attempt_time = None,

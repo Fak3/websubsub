@@ -11,13 +11,13 @@ from requests.exceptions import ConnectionError
 from websubsub.models import Subscription
 from websubsub.tasks import retry_failed, subscribe, unsubscribe
 
-from .base import BaseTestCase, method_url_body
+from .base import BaseTestCase
 
 
 class RetryLimitTests(BaseTestCase):
     """
-    Failed requests wait progressively longer, subject to the hub's Retry-After
-    and the configured limit for each failure type.
+    Each subscription backs off independently after a failure. Retries respect
+    the configured limit for each failure type.
     """
     def setUp(self):
         # GIVEN a fixed clock so the periodic task can run exactly when a retry is due
@@ -82,71 +82,43 @@ class RetryLimitTests(BaseTestCase):
             # AND the expired cancellation is queued separately, once
             unsub.assert_called_once_with(pk=expired.pk, retry=True)
 
-    def test_retry_after_seconds(self):
-        # GIVEN a hub that asks us to wait an hour
-        sub = make(Subscription, hub_url='http://hub.io', callback_urlname='wscallback')
-        responses.add('POST', 'http://hub.io', status=429, headers={'Retry-After': '3600'})
-        responses.add('POST', 'http://hub.io', status=202)
+    def test_hub_errors(self):
+        # GIVEN two requests to the same hub with different failure histories
+        sub = make(Subscription, hub_url='http://hub.io', callback_urlname='wscallback',
+                   retry_delay=76800)
+        unsub = make(Subscription, hub_url='http://hub.io', unsubscribe_status='requesting')
+        responses.add('POST', 'http://hub.io', status=500)
+
+        # WHEN the hub rejects both requests
         subscribe(pk=sub.pk)
+        unsubscribe(pk=unsub.pk)
 
-        # AND pending cancellations at this hub and another one
-        waiting = make(Subscription, hub_url='http://hub.io', unsubscribe_status='requesting')
-        make(Subscription, hub_url='http://other.io', unsubscribe_status='connerror')
-        responses.add('POST', 'http://other.io', status=202)
+        # THEN the repeated failure reaches the one-day cap
+        sub.refresh_from_db()
+        self.assertEqual(sub.next_retry_time, now() + timedelta(days=1))
 
-        # WHEN a queued cancellation runs during the pause
-        self.clock.utcnow.return_value += timedelta(seconds=3599)
-        unsubscribe(pk=waiting.pk)
+        # AND the cancellation starts with its own ten-minute wait
+        unsub.refresh_from_db()
+        self.assertEqual(unsub.next_retry_time, now() + timedelta(minutes=10))
 
-        # AND the counters are reset before the periodic task runs
-        call_command('websub_reset_counters')
+    def test_static_subscription_waiting_to_retry(self):
+        # GIVEN a failed static subscription waiting for its next retry
+        ssn = make(Subscription, topic='news', hub_url='http://hub.io/',
+                   callback_urlname='wscallback', static=True, subscribe_status='huberror',
+                   next_retry_time=now() + timedelta(minutes=10), retry_delay=600)
+        responses.add('POST', ssn.hub_url, status=202)
+
+        # WHEN the static subscriptions are loaded again
+        with self.settings(WEBSUBSUB_HUBS={ssn.hub_url: {
+            'subscriptions': [{'topic': ssn.topic, 'callback_urlname': ssn.callback_urlname}]
+        }}):
+            call_command('websub_static_subscribe')
+
+        # THEN the request still waits until the retry is due
+        self.assertEqual(len(responses.calls), 0)
+        self.clock.utcnow.return_value += timedelta(minutes=10)
         retry_failed()
-
-        # THEN only the other hub receives a new request
-        self.assertEqual([c.request.url for c in responses.calls],
-                         ['http://hub.io/', 'http://other.io/'])
-
-        # WHEN the hub's wait expires
-        self.clock.utcnow.return_value += timedelta(seconds=1)
-        retry_failed()
-
-        # THEN the original subscription and deferred cancellation are both sent
-        self.assertCountEqual([method_url_body(c)[2]['hub.mode'] for c in responses.calls[2:]],
-                              [['subscribe'], ['unsubscribe']])
-
-    @override_settings(USE_TZ=False)
-    def test_retry_after_date(self):
-        # GIVEN a hub that asks us to wait longer than the local one-day cap
-        self.clock.now.return_value = self.clock.utcnow.return_value
-        ssn = make(Subscription, hub_url='http://hub.io', unsubscribe_status='requesting')
-        responses.add('POST', 'http://hub.io', status=503,
-                      headers={'Retry-After': 'Fri, 03 Jan 2020 00:00:00 GMT'})
-
-        # WHEN the hub rejects the cancellation
-        unsubscribe(pk=ssn.pk)
-
-        # THEN the retry waits until the requested date
-        ssn.refresh_from_db()
-        self.assertEqual(ssn.next_retry_time, now() + timedelta(days=2))
-
-    def test_retry_after_cannot_shorten_backoff(self):
-        # GIVEN subscriptions whose next wait would exceed a day
-        headers = ('1', '-10', 'invalid', 'Wed, 01 Jan 1997 00:00:00 GMT')
-        for i, header in enumerate(headers):
-            ssn = make(Subscription,
-                hub_url=f'http://hub{i}.io',
-                callback_urlname='wscallback',
-                retry_delay=76800
-            )
-
-            # WHEN the hub supplies a short, invalid or expired Retry-After
-            responses.add('POST', ssn.hub_url, status=429, headers={'Retry-After': header})
-            subscribe(pk=ssn.pk)
-
-            # THEN the local wait is capped at one day
-            ssn.refresh_from_db()
-            self.assertEqual(ssn.huberror_count, 1)
-            self.assertEqual(ssn.next_retry_time, now() + timedelta(days=1))
+        self.assertEqual(len(responses.calls), 1)
 
     def test_verification_timeout(self):
         # GIVEN a hub that accepts requests without sending a verification
@@ -180,7 +152,11 @@ class RetryLimitTests(BaseTestCase):
         ssn.refresh_from_db()
         self.assertEqual(ssn.next_retry_time, now() + timedelta(minutes=10))
 
-        # WHEN the hub sends a valid challenge
+        # WHEN the hub sends a valid challenge after a retry was queued
+        self.clock.utcnow.return_value += timedelta(minutes=10)
+        with patch.object(subscribe, 'delay') as queued:
+            retry_failed()
+            queued.assert_called_once_with(pk=ssn.pk, retry=True)
         data['hub.challenge'] = '123'
         self.client.get(ssn.reverse_fullurl(), data)
 
@@ -188,6 +164,10 @@ class RetryLimitTests(BaseTestCase):
         ssn.refresh_from_db()
         self.assertEqual(ssn.retry_delay, 0)
         self.assertIsNone(ssn.next_retry_time)
+
+        # AND the queued worker skips the request
+        subscribe(pk=ssn.pk, retry=True)
+        self.assertEqual(len(responses.calls), 0)
 
     def test_reset_counters(self):
         # GIVEN a failed subscription waiting to retry

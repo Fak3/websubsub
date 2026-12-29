@@ -10,13 +10,6 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
-        migrations.CreateModel(
-            name='HubRateLimit',
-            fields=[
-                ('hub_url', models.TextField(primary_key=True, serialize=False)),
-                ('retry_after', models.DateTimeField()),
-            ],
-        ),
         migrations.AddField(
             model_name='subscription',
             name='next_retry_time',

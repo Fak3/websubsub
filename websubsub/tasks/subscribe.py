@@ -137,7 +137,7 @@ def subscribe(*, pk, retry=False):
     # developer in understanding the error. This is not meant to be shown to the end user.
     if response.status_code != status.HTTP_202_ACCEPTED:
         ssn.huberror_count += 1
-        ssn.save_attempt(now(), 'huberror', response)
+        ssn.save_attempt(now(), 'huberror')
         left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
         logger.error(f'Subscription {ssn.pk} got hub error {response.status_code}. Retries left: {left}')
         return

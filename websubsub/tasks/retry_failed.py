@@ -13,7 +13,7 @@ from requests import post
 from requests.exceptions import ConnectionError
 from rest_framework import status
 
-from ..models import HubRateLimit, RETRY_INTERVAL, Subscription
+from ..models import RETRY_INTERVAL, Subscription
 from . import subscribe
 from . import unsubscribe
 
@@ -28,9 +28,8 @@ def retry_failed():
     current = now()
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
     due = Q(next_retry_time__isnull=True) | Q(next_retry_time__lte=current)
-    limited = HubRateLimit.objects.filter(retry_after__gt=current).values('hub_url')
     # An atomic update below claims each retry. Allow a lost task to be queued again.
-    ready = Subscription.objects.filter(due).exclude(hub_url__in=limited).exclude(
+    ready = Subscription.objects.filter(due).exclude(
         retry_queued_at__gt=current - timedelta(seconds=RETRY_INTERVAL)
     )
 
@@ -73,8 +72,7 @@ def retry_failed():
     errors = verify_timeout | connerror | huberror | verifyerror
 
     # Exclude explicitly unsubscribed
-    deferred = Q(subscribe_status='requesting', next_retry_time__isnull=False)
-    tosubscribe = ready.filter((errors | deferred) & Q(unsubscribe_status__isnull=True))
+    tosubscribe = ready.filter(errors & Q(unsubscribe_status__isnull=True))
 
     logger.debug(f'{tosubscribe.count()} subscriptions to retry subscribe.')
     for ssn in tosubscribe:
@@ -105,8 +103,7 @@ def retry_failed():
 
     errors = verify_timeout | connerror | huberror | verifyerror
 
-    deferred = Q(unsubscribe_status='requesting', next_retry_time__isnull=False)
-    tounsubscribe = ready.filter(errors | deferred)
+    tounsubscribe = ready.filter(errors)
     logger.debug(f'{tounsubscribe.count()} subscriptions to retry unsubscribe.')
     for ssn in tounsubscribe:
         if tounsubscribe.filter(pk=ssn.pk).update(retry_queued_at=current):

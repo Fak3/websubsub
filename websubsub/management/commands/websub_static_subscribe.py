@@ -3,6 +3,7 @@ from django.apps import apps
 from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.urls import resolve, Resolver404
+from django.utils.timezone import now
 
 from websubsub.models import Subscription
 from websubsub.tasks import subscribe
@@ -113,7 +114,7 @@ class Command(BaseCommand):
                 huberror_count = 0,
                 verifytimeout_count = 0,
                 verifyerror_count = 0,
-                next_retry_time = ssn.next_retry_time if ssn.unsubscribe_status == 'requesting' else None,
+                next_retry_time = None,
                 retry_delay = 0,
                 retry_queued_at = None,
                 subscribe_attempt_time = None,
@@ -151,6 +152,11 @@ class Command(BaseCommand):
                 )
             return ssn
 
+        # Keep the failure status so retry_failed can still find this subscription.
+        if not kwargs['force'] and ssn.defer_request(now(), retry=False):
+            print(f'Subscription {ssn.pk} is waiting to retry at {ssn.next_retry_time}.')
+            return ssn
+
         if not ssn.callback_url == newurl:
             print(
                 f'It looks like you have changed urls recently. Static subscription '
@@ -159,7 +165,7 @@ class Command(BaseCommand):
                 f'{ssn.callback_url}, but now this urlname resolves to {newurl}. '
                 f'Scheduling to resubscribe with new callback_url.'
             )
-            ssn.update(subscribe_status='requesting')
+            ssn.update(subscribe_status='requesting', next_retry_time=None, retry_queued_at=None)
             subscribe.delay(pk=ssn.pk)
             return ssn
         
@@ -170,7 +176,7 @@ class Command(BaseCommand):
             )
             return ssn
             
-        ssn.update(subscribe_status='requesting')
+        ssn.update(subscribe_status='requesting', next_retry_time=None, retry_queued_at=None)
         subscribe.delay(pk=ssn.pk)
         print(
             f'Static subscription {ssn.pk} with \n'

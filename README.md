@@ -123,19 +123,16 @@ Subscription.objects.get(pk=4).unsubscribe()
 
 ### Retrying failed requests
 
+Each subscription has its own retry schedule for subscribing or unsubscribing.
 After a connection error, a hub error or a malformed verification request,
 `retry_failed` waits at least 10 minutes before retrying. Each consecutive
 failure doubles the wait, up to one day. The first verification timeout uses
 `WEBSUBSUB_VERIFY_WAIT_TIME`. Repeated timeouts also back off. Retries run
-on the first scheduled check after the wait, subject to the limits below.
-
-If a hub returns HTTP 429 or 503 with a `Retry-After` header, requests to that
-hub URL wait for the specified number of seconds or HTTP date. A shorter
-wait never overrides the subscription's own delay. For HTTP 429 without a
-usable header, all requests to that hub URL wait for the local delay.
+on the first scheduled check when the wait has elapsed and the limits below
+allow another attempt.
 
 Successful verification, an explicit `subscribe()` or `unsubscribe()` call,
-and resetting the counters clear the local delay. They leave hub limits in place.
+and resetting the counters clear the delay.
 
 
 ## Settings

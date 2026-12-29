@@ -1,5 +1,4 @@
 import logging
-import re
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 from uuid import uuid4
@@ -9,35 +8,10 @@ from django.db.models import (
 )
 from django.conf import settings
 from django.urls import reverse
-from django.utils.http import parse_http_date
 
 
 logger = logging.getLogger('websubsub.models')
 RETRY_INTERVAL = 600  # seconds
-
-
-class HubRateLimit(Model):
-    hub_url = TextField(primary_key=True)
-    retry_after = DateTimeField()
-
-    @classmethod
-    def record(cls, hub_url, response, attempted_at, fallback):
-        value = response.headers.get('Retry-After', '').strip()
-        try:
-            if re.fullmatch('[0-9]+', value):
-                until = attempted_at + timedelta(seconds=int(value))
-            else:
-                until = datetime.fromtimestamp(parse_http_date(value), attempted_at.tzinfo)
-        except (ValueError, OverflowError, OSError):
-            if response.status_code != 429:
-                return fallback
-            until = fallback
-
-        if until > attempted_at:
-            # Concurrent responses from the same hub must not shorten its pause.
-            cls.objects.get_or_create(hub_url=hub_url, defaults={'retry_after': until})
-            cls.objects.filter(hub_url=hub_url, retry_after__lt=until).update(retry_after=until)
-        return max(until, fallback)
 
 
 class Subscription(Model):
@@ -83,37 +57,23 @@ class Subscription(Model):
     retry_delay = IntegerField(default=0, null=True, blank=True)
     retry_queued_at = DateTimeField(null=True, blank=True)
 
-    def defer_request(self, current, retry):
-        # A callback or a new request may have superseded this queued retry.
+    def defer_request(self, current: datetime, retry: bool) -> bool:
+        """
+        Return True if a queued retry was superseded or the subscription is still
+        waiting. Both workers check here before sending a request, so a future
+        hub limit can be checked independently of the subscription's backoff.
+        """
         if retry and self.retry_queued_at is None:
             return True
-        if self.next_retry_time and self.next_retry_time > current:
-            return True
+        return self.next_retry_time is not None and current < self.next_retry_time
 
-        limit = HubRateLimit.objects.filter(hub_url=self.hub_url, retry_after__gt=current).first()
-        if not limit:
-            return False
-
-        pending = Subscription.objects.filter(
-            pk=self.pk, subscribe_status=self.subscribe_status,
-            unsubscribe_status=self.unsubscribe_status
-        )
-        if self.unsubscribe_status is None:
-            # Keep the callback available if the user cancels during the pause.
-            self.callback_url = self.callback_url or self.reverse_fullurl()
-            if self.subscribe_status == 'verified':
-                self.subscribe_status = 'requesting'
-        pending.update(
-            subscribe_status=self.subscribe_status, callback_url=self.callback_url,
-            next_retry_time=limit.retry_after, retry_queued_at=None
-        )
-        return True
-
-    def schedule_retry(self, attempted_at):
+    def schedule_retry(self, attempted_at: datetime) -> None:
+        """Double the delay after a failure, starting at ten minutes and capping it at a day."""
         self.retry_delay = min(86400, max(RETRY_INTERVAL, (self.retry_delay or 0) * 2))
         self.next_retry_time = attempted_at + timedelta(seconds=self.retry_delay)
 
-    def save_attempt(self, attempted_at, status, response=None):
+    def save_attempt(self, attempted_at: datetime, status: str) -> None:
+        """Save the request outcome and the earliest time for another attempt."""
         # Do not overwrite a cancellation or resubscription made during the POST.
         pending = Subscription.objects.filter(
             pk=self.pk, subscribe_status=self.subscribe_status,
@@ -127,11 +87,6 @@ class Subscription(Model):
             self.next_retry_time = attempted_at + timedelta(seconds=self.retry_delay)
         else:
             self.next_retry_time = None
-
-        if response is not None and response.status_code in (429, 503):
-            self.next_retry_time = HubRateLimit.record(
-                self.hub_url, response, attempted_at, self.next_retry_time
-            )
 
         if self.unsubscribe_status is None:
             self.subscribe_status = status
