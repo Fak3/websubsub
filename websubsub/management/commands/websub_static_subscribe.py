@@ -113,6 +113,9 @@ class Command(BaseCommand):
                 huberror_count = 0,
                 verifytimeout_count = 0,
                 verifyerror_count = 0,
+                next_retry_time = ssn.next_retry_time if ssn.unsubscribe_status == 'requesting' else None,
+                retry_delay = 0,
+                retry_queued_at = None,
                 subscribe_attempt_time = None,
                 unsubscribe_attempt_time = None
             )
@@ -123,7 +126,8 @@ class Command(BaseCommand):
                     f'Static subscription {ssn.pk} with topic "{topic}" was previously '
                     f'explicitly unsubscribed, forcing resubscribe.'
                 )
-                ssn.update(unsubscribe_status=None, subscribe_status='requesting')
+                ssn.update(unsubscribe_status=None, subscribe_status='requesting',
+                           retry_queued_at=None, next_retry_time=None)
                 if not kwargs['reset_counters']:
                     # If --reset-counters is false, we have not reset counters above, so 
                     # we must do it now to ensure force resubscribe.
@@ -133,6 +137,7 @@ class Command(BaseCommand):
                         huberror_count = 0,
                         verifytimeout_count = 0,
                         verifyerror_count = 0,
+                        retry_delay = 0,
                         subscribe_attempt_time = None,
                         unsubscribe_attempt_time = None
                     )

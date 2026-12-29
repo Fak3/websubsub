@@ -25,15 +25,19 @@ def _declared_static_subscriptions():
 
 @shared_task(name='websubsub.tasks.subscribe')
 @lock_or_exit('websubsub_{pk}')
-def subscribe(*, pk):
+def subscribe(*, pk, retry=False):
     ssn = Subscription.objects.get(pk=pk)
 
     if ssn.unsubscribe_status is not None:
         logger.warning(f'Subscription {ssn.pk} was explicitly unsubscribed, skipping.')
         return
 
+    if ssn.defer_request(now(), retry):
+        return
+
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
     if ssn.subscribe_status == 'verifying' \
+       and ssn.subscribe_attempt_time \
        and now() < ssn.subscribe_attempt_time + waittime:
         logger.info(
             f'Subscription {ssn.pk} was attempted to subscribe recently and '
@@ -108,16 +112,12 @@ def subscribe(*, pk):
         response = post(ssn.hub_url, data, timeout=10)
     except Exception as e:
         ssn.connerror_count += 1
-        ssn.subscribe_status = 'connerror'
-        ssn.save()
+        ssn.save_attempt(now(), 'connerror')
         if isinstance(e, ConnectionError):
             logger.error(str(e))
         else:
             logger.exception(e)
-        if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is None:
-            left = 'unlimited'
-        else:
-            left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
+        left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
         logger.error(f'Subscription {ssn.pk} failed to connect to hub '
                      f'{ssn.hub_url}. Retries left: {left}')
         return
@@ -126,9 +126,6 @@ def subscribe(*, pk):
             logger.info(f'Subscription {ssn.pk} with topic {ssn.topic}, urlname {ssn.callback_urlname}, got hub response {response}')
         else:
             logger.info(f'Subscription {ssn.pk}, got hub response')
-    finally:
-        ssn.subscribe_attempt_time = now()
-        ssn.save()
 
     # If the hub URL supports WebSub and is able to handle the subscription or unsubscription
     # request, it MUST respond to a subscription request with an HTTP 202 "Accepted" response
@@ -139,17 +136,11 @@ def subscribe(*, pk):
     # description of the error in the response body as plain text, used to assist the client
     # developer in understanding the error. This is not meant to be shown to the end user.
     if response.status_code != status.HTTP_202_ACCEPTED:
-        # TODO: handle specific response codes accordingly
-        ssn.subscribe_status = 'huberror'
         ssn.huberror_count += 1
-        ssn.save()
-        if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is None:
-            left = 'unlimited'
-        else:
-            left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
+        ssn.save_attempt(now(), 'huberror', response)
+        left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
         logger.error(f'Subscription {ssn.pk} got hub error {response.status_code}. Retries left: {left}')
         return
 
-    ssn.subscribe_status = 'verifying'
-    ssn.save()
+    ssn.save_attempt(now(), 'verifying')
 

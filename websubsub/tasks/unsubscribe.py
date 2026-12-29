@@ -20,15 +20,19 @@ logger = logging.getLogger('websubsub.tasks.unsubscribe')
 
 @shared_task(name='websubsub.tasks.unsubscribe', retries=10)
 @lock_wait('websubsub_{pk}')
-def unsubscribe(*, pk):
+def unsubscribe(*, pk, retry=False):
     ssn = Subscription.objects.get(pk=pk)
 
     if ssn.unsubscribe_status is None:
         logger.warning(f'Subscription {ssn.pk} was explicitly resubscribed, skipping.')
         return
 
+    if ssn.defer_request(now(), retry):
+        return
+
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
     if ssn.unsubscribe_status == 'verifying' \
+       and ssn.unsubscribe_attempt_time \
        and now() < ssn.unsubscribe_attempt_time + waittime:
         logger.warning(
             f'Subscription {ssn.pk} was attempted to unsubscribe recently and'
@@ -46,23 +50,16 @@ def unsubscribe(*, pk):
         rr = post(ssn.hub_url, data, timeout=10)
     except Exception as e:
         ssn.connerror_count += 1
-        ssn.unsubscribe_status = 'connerror'
-        ssn.save()
+        ssn.save_attempt(now(), 'connerror')
         if isinstance(e, ConnectionError):
             logger.error(str(e))
         else:
             logger.exception(e)
-        if settings.WEBSUBSUB_MAX_CONNECT_RETRIES is None:
-            left = 'unlimited'
-        else:
-            left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
+        left = max(0, settings.WEBSUBSUB_MAX_CONNECT_RETRIES - ssn.connerror_count)
         logger.error(f'While unsubscribing {ssn.pk} failed to connect to hub. Retries left: {left}')
         return
     else:
         logger.debug(f'Subscription {ssn.pk}, got hub response')
-    finally:
-        ssn.unsubscribe_attempt_time = now()
-        ssn.save()
 
     # If the hub URL supports WebSub and is able to handle the subscription or unsubscription
     # request, it MUST respond to a subscription request with an HTTP 202 "Accepted" response
@@ -73,17 +70,11 @@ def unsubscribe(*, pk):
     # description of the error in the response body as plain text, used to assist the client
     # developer in understanding the error. This is not meant to be shown to the end user.
     if rr.status_code != status.HTTP_202_ACCEPTED:
-        # TODO: handle specific response codes accordingly
-        ssn.unsubscribe_status = 'huberror'
         ssn.huberror_count += 1
-        ssn.save()
-        if settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES is None:
-            left = 'unlimited'
-        else:
-            left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
+        ssn.save_attempt(now(), 'huberror', rr)
+        left = max(0, settings.WEBSUBSUB_MAX_HUB_ERROR_RETRIES - ssn.huberror_count)
         logger.error(f'Subscription {ssn.pk} got hub error {rr.status_code}. Retries left: {left}')
         return
 
-    ssn.unsubscribe_status = 'verifying'
-    ssn.save()
+    ssn.save_attempt(now(), 'verifying')
 

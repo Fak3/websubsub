@@ -33,6 +33,10 @@ WEBSUBSUB_OWN_ROOTURL = 'http://example.com/'
 DUMBLOCK_REDIS_URL= 'redis://redishost:6379'
 ```
 
+Run `./manage.py migrate` before starting the app and Celery workers. When
+upgrading, pause Celery beat and restart the workers with the new code before
+resuming the schedule. Older workers cannot process the new retry tasks.
+
 Add `websubsub.tasks.refresh_subscriptions` and `websubsub.tasks.retry_failed` to celerybeat
 schedule. If you define it in `settings.py`:
 
@@ -117,6 +121,22 @@ from websubsub.models import Subscription
 Subscription.objects.get(pk=4).unsubscribe()
 ```
 
+### Retrying failed requests
+
+After a connection error, a hub error or a malformed verification request,
+`retry_failed` waits at least 10 minutes before retrying. Each consecutive
+failure doubles the wait, up to one day. The first verification timeout uses
+`WEBSUBSUB_VERIFY_WAIT_TIME`. Repeated timeouts also back off. Retries run
+on the first scheduled check after the wait, subject to the limits below.
+
+If a hub returns HTTP 429 or 503 with a `Retry-After` header, requests to that
+hub URL wait for the specified number of seconds or HTTP date. A shorter
+wait never overrides the subscription's own delay. For HTTP 429 without a
+usable header, all requests to that hub URL wait for the local delay.
+
+Successful verification, an explicit `subscribe()` or `unsubscribe()` call,
+and resetting the counters clear the local delay. They leave hub limits in place.
+
 
 ## Settings
 
@@ -128,9 +148,9 @@ _WEBSUBSUB_AUTOFIX_URLS_ - If `True`, then `websubsub.tasks.subscribe()` task wi
 
 _WEBSUBSUB_DEFAULT_HUB_URL_
 
-Set any of the following retry limits to `None` to retry indefinitely for that
-failure type. The default is `2` for each. Set a limit to `0` to disable those
-retries. The periodic task schedule and verification wait time still apply.
+Each of the following limits defaults to `2`. A failure is eligible for a
+retry while its counter is below the limit. Set a limit to `0` to disable
+retries for that failure type.
 
 _WEBSUBSUB_MAX_CONNECT_RETRIES_
 

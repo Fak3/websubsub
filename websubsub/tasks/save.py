@@ -36,13 +36,29 @@ def save(*, pk, **kwargs):
         )
         return
     
+    # A late callback must not change the opposite operation's retry schedule.
+    if 'subscribe_status' in kwargs and ssn.unsubscribe_status is not None:
+        return
+    if 'unsubscribe_status' in kwargs and ssn.unsubscribe_status is None:
+        return
+
     if kwargs.get('subscribe_status') == 'verified' and not ssn.subscribe_status == 'verifying':
         logger.warning(
             f'Updating subscription {pk} subscribe_status to "verified", but its current status'
             f'is not "verifying", it is {ssn.subscribe_status}.'
         )
         
-    Subscription.objects.filter(pk=pk).update(**kwargs)
+    status = kwargs.get('unsubscribe_status') or kwargs.get('subscribe_status')
+    if status == 'verifyerror':
+        if (ssn.unsubscribe_status or ssn.subscribe_status) in ('verified', 'denied'):
+            return
+        ssn.schedule_retry(now())
+        kwargs.update(next_retry_time=ssn.next_retry_time, retry_delay=ssn.retry_delay,
+                      retry_queued_at=None)
+    elif status in ('verified', 'denied'):
+        kwargs.update(next_retry_time=None, retry_delay=0, retry_queued_at=None)
+
+    Subscription.objects.filter(pk=pk, unsubscribe_status=ssn.unsubscribe_status).update(**kwargs)
     if kwargs.get('subscribe_status') == 'verified':
         logger.info(f'Subscription {pk} verified.')
     else:
