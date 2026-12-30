@@ -6,7 +6,7 @@ from uuid import uuid4
 from celery import shared_task
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Case, F, Q, Value, When
+from django.db.models import F, Q
 from django.urls import reverse
 from django.utils.timezone import now
 from dumblock import lock_or_exit, lock_wait
@@ -27,64 +27,29 @@ def retry_failed():
     This task should be scheduled to launch periodically
     """
     cutoff = now() - timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
+    subscribe_timeout = Q(**{
+        'subscribe_attempt_time__lt': cutoff,
+        'subscribe_status': 'verifying',
+        'unsubscribe_status__isnull': True
+    })
+    unsubscribe_timeout = Q(**{
+        'unsubscribe_attempt_time__lt': cutoff,
+        'unsubscribe_status': 'verifying'
+    })
     timed_out = Subscription.objects.filter(
-        Q(**{
-            'subscribe_status': 'verifying',
-            'subscribe_attempt_time__lt': cutoff,
-            'unsubscribe_status__isnull': True
-        }) | Q(**{
-            'unsubscribe_status': 'verifying',
-            'unsubscribe_attempt_time__lt': cutoff
-        }),
+        subscribe_timeout | unsubscribe_timeout,
         verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES
     )
 
-    # Select before incrementing so the last allowed retry is still sent.
-    # Move only the active operation to 'requesting' so the next run won't
-    # count the same timeout again while the task is in the queue.
+    # Check the limit before counting so the last allowed retry is still queued.
     with transaction.atomic():
-        retries = list(timed_out.select_for_update().values_list('pk', 'unsubscribe_status'))
-        retry_ids = [pk for pk, _ in retries]
-        timed_out.filter(pk__in=retry_ids).update(
-            verifytimeout_count=F('verifytimeout_count') + 1,
-            subscribe_status=Case(
-                When(unsubscribe_status__isnull=True, then=Value('requesting')),
-                default=F('subscribe_status')
-            ),
-            unsubscribe_status=Case(
-                When(unsubscribe_status='verifying', then=Value('requesting')),
-                default=F('unsubscribe_status')
-            )
-        )
-
-    for index, (pk, unsubscribe_status) in enumerate(retries):
-        try:
-            if unsubscribe_status is None:
-                subscribe.delay(pk=pk)
-            else:
-                unsubscribe.delay(pk=pk)
-        except Exception:
-            # If the broker fails, leave unsent retries for the next run.
-            # A worker or a callback may already have changed the status.
-            pending = Subscription.objects.filter(verifytimeout_count__gt=0)
-            unsent = retries[index:]
-            pending.filter(
-                pk__in=[pk for pk, status in unsent if status is None],
-                subscribe_status='requesting', unsubscribe_status__isnull=True,
-                subscribe_attempt_time__lt=cutoff
-            ).update(subscribe_status='verifying', verifytimeout_count=F('verifytimeout_count') - 1)
-            pending.filter(
-                pk__in=[pk for pk, status in unsent if status is not None],
-                unsubscribe_status='requesting', unsubscribe_attempt_time__lt=cutoff
-            ).update(unsubscribe_status='verifying', verifytimeout_count=F('verifytimeout_count') - 1)
-            raise
-
-    # A fast worker may already have recorded a new error for this retry.
-    remaining = Subscription.objects.exclude(pk__in=retry_ids)
+        retry_ids = list(timed_out.select_for_update().values_list('pk', flat=True))
+        timed_out.filter(pk__in=retry_ids).update(verifytimeout_count=F('verifytimeout_count') + 1)
 
     #-----------------
     # Subscribe errors
     #-----------------
+    verify_timeout = subscribe_timeout & Q(pk__in=retry_ids)
     connerror = Q(**{
         'subscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
@@ -113,10 +78,10 @@ def retry_failed():
                 f'attempts. Or reset retry counters with `./manage.py websub_reset_counters`.'
             )
             
-    errors = connerror | huberror | verifyerror
+    errors = verify_timeout | connerror | huberror | verifyerror
 
     # Exclude explicitly unsubscribed
-    tosubscribe = remaining.filter(errors & Q(unsubscribe_status__isnull=True))
+    tosubscribe = Subscription.objects.filter(errors & Q(unsubscribe_status__isnull=True))
 
     logger.debug(f'{tosubscribe.count()} subscriptions to retry subscribe.')
     for ssn in tosubscribe:
@@ -125,6 +90,7 @@ def retry_failed():
     #------------------
     # Unubscribe errors
     #------------------
+    verify_timeout = unsubscribe_timeout & Q(pk__in=retry_ids)
     connerror = Q(**{
         'unsubscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
@@ -139,9 +105,9 @@ def retry_failed():
         'verifyerror_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
     })
 
-    errors = connerror | huberror | verifyerror
+    errors = verify_timeout | connerror | huberror | verifyerror
     
-    tounsubscribe = remaining.filter(errors)
+    tounsubscribe = Subscription.objects.filter(errors)
     logger.debug(f'{tounsubscribe.count()} subscriptions to retry unsubscribe.')
     for ssn in tounsubscribe:
         unsubscribe.delay(pk=ssn.pk)
