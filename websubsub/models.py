@@ -11,6 +11,10 @@ from django.urls import reverse
 
 
 logger = logging.getLogger('websubsub.models')
+
+# schedule_retry() uses this as the initial delay after a failure.
+# retry_failed() also allows this much time for a queued task to run
+# before it can queue another retry for the same subscription.
 RETRY_INTERVAL = 600  # seconds
 
 
@@ -53,15 +57,48 @@ class Subscription(Model):
 
     subscribe_attempt_time = DateTimeField(null=True, blank=True)
     unsubscribe_attempt_time = DateTimeField(null=True, blank=True)
-    next_retry_time = DateTimeField(null=True, blank=True)
-    retry_delay = IntegerField(default=0, null=True, blank=True)
-    retry_queued_at = DateTimeField(null=True, blank=True)
+
+    # retry_failed() skips subscriptions whose next_retry_time is in the future.
+    # The workers check it again in defer_request() because another attempt
+    # may have moved the deadline since the task was queued.
+    next_retry_time = DateTimeField(
+        null=True, blank=True,
+        help_text='Workers skip requests for this subscription until this time.'
+    )
+
+    # schedule_retry() doubles the previous delay after each failure and uses
+    # it to calculate next_retry_time. Successful verification and explicit
+    # subscribe() or unsubscribe() calls reset the delay to zero.
+    retry_delay = IntegerField(
+        default=0, null=True, blank=True,
+        help_text='The delay in seconds used to calculate the next retry time.'
+    )
+
+    # retry_failed() sets this timestamp before queuing a task so concurrent
+    # runs do not queue the same retry. save_attempt() clears it after the
+    # request, and tasks.save clears it when a callback supersedes the retry.
+    retry_queued_at = DateTimeField(
+        null=True, blank=True,
+        help_text='The time the scheduler reserved this subscription for a retry.'
+    )
 
     def defer_request(self, current: datetime, retry: bool) -> bool:
         """
-        Return True if a queued retry was superseded or the subscription is still
-        waiting. Both workers check here before sending a request, so a future
-        hub limit can be checked independently of the subscription's backoff.
+        Return True if the worker should skip this request to the hub.
+
+        The subscribe and unsubscribe tasks call this after loading the
+        subscription and checking which operation is still active. A retry
+        queued by retry_failed() can be obsolete by the time the worker runs.
+        For example, a callback can change 'verifying' to 'verified' and clear
+        retry_queued_at. A retry with no such timestamp must stop here.
+
+        All requests, including those started outside retry_failed(), must
+        respect next_retry_time. For example, a second task may start after
+        the first recorded a 'huberror' and scheduled a later retry. The
+        workers check WEBSUBSUB_VERIFY_WAIT_TIME separately for 'verifying'.
+
+        A future per-hub rate limit could be checked here without changing
+        the retry schedule of individual subscriptions.
         """
         if retry and self.retry_queued_at is None:
             return True
@@ -74,7 +111,12 @@ class Subscription(Model):
 
     def save_attempt(self, attempted_at: datetime, status: str) -> None:
         """Save the request outcome and the earliest time for another attempt."""
-        # Do not overwrite a cancellation or resubscription made during the POST.
+        # The worker loaded this subscription before sending the POST. While
+        # the request was in flight, the user may have cancelled or renewed
+        # the subscription. Even if both statuses still match, another attempt
+        # may have changed next_retry_time. pending.update() checks all three
+        # values in the UPDATE itself so a late response cannot overwrite
+        # those changes.
         pending = Subscription.objects.filter(
             pk=self.pk, subscribe_status=self.subscribe_status,
             unsubscribe_status=self.unsubscribe_status, next_retry_time=self.next_retry_time

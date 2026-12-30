@@ -13,16 +13,16 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='subscription',
             name='next_retry_time',
-            field=models.DateTimeField(blank=True, null=True),
+            field=models.DateTimeField(blank=True, help_text='Workers skip requests for this subscription until this time.', null=True),
         ),
         migrations.AddField(
             model_name='subscription',
             name='retry_delay',
-            field=models.IntegerField(blank=True, default=0, null=True),
+            field=models.IntegerField(blank=True, default=0, help_text='The delay in seconds used to calculate the next retry time.', null=True),
         ),
         migrations.AddField(
             model_name='subscription',
             name='retry_queued_at',
-            field=models.DateTimeField(blank=True, null=True),
+            field=models.DateTimeField(blank=True, help_text='The time the scheduler reserved this subscription for a retry.', null=True),
         ),
     ]
