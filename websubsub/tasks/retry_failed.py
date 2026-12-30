@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from celery import shared_task
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import F, Q
 from django.urls import reverse
 from django.utils.timezone import now
 from dumblock import lock_or_exit, lock_wait
@@ -26,6 +26,19 @@ def retry_failed():
     This task should be scheduled to launch periodically
     """
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
+
+    # Increase verifytimeout_count for tasks stuck in verifying state
+    Subscription.objects.filter(
+        Q(**{
+            'subscribe_attempt_time__lt': now() - waittime,
+            'subscribe_status': 'verifying',
+            'unsubscribe_status__isnull': True
+        }) | Q(**{
+            'unsubscribe_attempt_time__lt': now() - waittime,
+            'unsubscribe_status': 'verifying'
+        }),
+        verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES
+    ).update(verifytimeout_count=F('verifytimeout_count') + 1)
 
     #-----------------
     # Subscribe errors
