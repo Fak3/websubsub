@@ -56,6 +56,7 @@ class StaticSubscriptionExistingTest(BaseTestCase):
                 'hub_url': 'http://hub.io/',
                 'huberror_count': 0,
                 'lease_expiration_time': None,
+                'next_retry_time': None,
                 'subscribe_attempt_time': ANY,
                 'subscribe_status': 'verifying',
                 'time_created': ANY,

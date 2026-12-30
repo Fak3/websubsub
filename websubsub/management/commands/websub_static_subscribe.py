@@ -3,6 +3,7 @@ from django.apps import apps
 from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.urls import resolve, Resolver404
+from django.utils.timezone import now
 
 from websubsub.models import Subscription
 from websubsub.tasks import subscribe
@@ -113,6 +114,7 @@ class Command(BaseCommand):
                 huberror_count = 0,
                 verifytimeout_count = 0,
                 verifyerror_count = 0,
+                next_retry_time = None,
                 subscribe_attempt_time = None,
                 unsubscribe_attempt_time = None
             )
@@ -123,7 +125,8 @@ class Command(BaseCommand):
                     f'Static subscription {ssn.pk} with topic "{topic}" was previously '
                     f'explicitly unsubscribed, forcing resubscribe.'
                 )
-                ssn.update(unsubscribe_status=None, subscribe_status='requesting')
+                ssn.update(unsubscribe_status=None, subscribe_status='requesting',
+                           next_retry_time=None)
                 if not kwargs['reset_counters']:
                     # If --reset-counters is false, we have not reset counters above, so 
                     # we must do it now to ensure force resubscribe.
@@ -146,6 +149,13 @@ class Command(BaseCommand):
                 )
             return ssn
 
+        # Keep the failure status so retry_failed can still find this subscription.
+        if not kwargs['force'] and ssn.defer_request(now(), retry=False):
+            print(f'Subscription {ssn.pk} is waiting to retry at {ssn.next_retry_time}.')
+            return ssn
+
+        # A due retry still needs its previous deadline to calculate the next delay.
+        deadline = None if kwargs['force'] else ssn.next_retry_time
         if not ssn.callback_url == newurl:
             print(
                 f'It looks like you have changed urls recently. Static subscription '
@@ -154,7 +164,7 @@ class Command(BaseCommand):
                 f'{ssn.callback_url}, but now this urlname resolves to {newurl}. '
                 f'Scheduling to resubscribe with new callback_url.'
             )
-            ssn.update(subscribe_status='requesting')
+            ssn.update(subscribe_status='requesting', next_retry_time=deadline)
             subscribe.delay(pk=ssn.pk)
             return ssn
         
@@ -165,7 +175,7 @@ class Command(BaseCommand):
             )
             return ssn
             
-        ssn.update(subscribe_status='requesting')
+        ssn.update(subscribe_status='requesting', next_retry_time=deadline)
         subscribe.delay(pk=ssn.pk)
         print(
             f'Static subscription {ssn.pk} with \n'

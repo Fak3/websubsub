@@ -21,6 +21,7 @@ class Command(BaseCommand):
             huberror_count = 0,
             verifytimeout_count = 0,
             verifyerror_count = 0,
+            next_retry_time = None,
             subscribe_attempt_time = None,
             unsubscribe_attempt_time = None
         )
@@ -31,6 +32,7 @@ class Command(BaseCommand):
             '  huberror_count = 0\n'
             '  verifytimeout_count = 0\n'
             '  verifyerror_count = 0\n'
+            '  next_retry_time = None\n'
             '  subscribe_attempt_time = None\n'
             '  unsubscribe_attempt_time = None'
         )

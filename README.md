@@ -33,6 +33,10 @@ WEBSUBSUB_OWN_ROOTURL = 'http://example.com/'
 DUMBLOCK_REDIS_URL= 'redis://redishost:6379'
 ```
 
+Run `./manage.py migrate` before starting the app and Celery workers. When
+upgrading, pause Celery beat and restart the workers with the new code before
+resuming the schedule. Older workers cannot process the new retry tasks.
+
 Add `websubsub.tasks.refresh_subscriptions` and `websubsub.tasks.retry_failed` to celerybeat
 schedule. If you define it in `settings.py`:
 
@@ -117,6 +121,19 @@ from websubsub.models import Subscription
 Subscription.objects.get(pk=4).unsubscribe()
 ```
 
+### Retrying failed requests
+
+Each subscription has its own retry schedule for subscribing or unsubscribing.
+After a connection error, a hub error or a malformed verification request,
+`retry_failed` waits at least 10 minutes before retrying. Each consecutive
+failure doubles the wait, up to one day. The first verification timeout uses
+`WEBSUBSUB_VERIFY_WAIT_TIME`. Repeated timeouts also back off. Retries run
+on the first scheduled check when the wait has elapsed and the limits below
+allow another attempt.
+
+Successful verification, an explicit `subscribe()` or `unsubscribe()` call,
+and resetting the counters clear the delay.
+
 
 ## Settings
 
@@ -127,6 +144,10 @@ _DUMBLOCK_REDIS_URL_ - ex.: `redis://redishost:6379`. Required. Will be used to 
 _WEBSUBSUB_AUTOFIX_URLS_ - If `True`, then `websubsub.tasks.subscribe()` task will be allowed to ovewrite subscription.callback_url, resolving its callback_urlname. If False, it will print an error and exit. Default: `True`
 
 _WEBSUBSUB_DEFAULT_HUB_URL_
+
+Each of the following limits defaults to `2`. A failure is eligible for a
+retry while its counter is below the limit. Set a limit to `0` to disable
+retries for that failure type.
 
 _WEBSUBSUB_MAX_CONNECT_RETRIES_
 

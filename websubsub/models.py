@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta
 from urllib.parse import urljoin
 from uuid import uuid4
 
@@ -10,6 +11,10 @@ from django.urls import reverse
 
 
 logger = logging.getLogger('websubsub.models')
+
+# schedule_retry() uses this as the initial delay after a failure.
+# Each subsequent failure doubles this interval up to one day.
+RETRY_INTERVAL = 600  # seconds
 
 
 class Subscription(Model):
@@ -52,6 +57,93 @@ class Subscription(Model):
     subscribe_attempt_time = DateTimeField(null=True, blank=True)
     unsubscribe_attempt_time = DateTimeField(null=True, blank=True)
 
+    # retry_failed() skips subscriptions whose next_retry_time is in the future.
+    # The workers check it again in defer_request() because another attempt
+    # may have moved the deadline since the task was queued.
+    next_retry_time = DateTimeField(
+        null=True, blank=True,
+        help_text='Workers skip requests for this subscription until this time.'
+    )
+
+    def defer_request(self, current: datetime, retry: bool) -> bool:
+        """
+        Return True if the worker should skip this request to the hub.
+
+        The subscribe and unsubscribe tasks call this after loading the
+        subscription and checking which operation is still active. A retry
+        queued by retry_failed() can be obsolete by the time the worker runs.
+        For example, a callback can change 'verifying' to 'verified' or
+        'denied', or an explicit request can reset the status to 'requesting'.
+
+        All requests, including those started outside retry_failed(), must
+        respect next_retry_time. For example, a second task may start after
+        the first recorded a 'huberror' and scheduled a later retry. The
+        workers check WEBSUBSUB_VERIFY_WAIT_TIME separately for 'verifying'.
+
+        A future per-hub rate limit could be checked here without changing
+        the retry schedule of individual subscriptions.
+        """
+        status = self.unsubscribe_status or self.subscribe_status
+        if retry and status not in ('connerror', 'huberror', 'verifyerror', 'verifying'):
+            return True
+        return self.next_retry_time is not None and current < self.next_retry_time
+
+    def schedule_retry(self, attempted_at: datetime, status: str) -> None:
+        """
+        Set next_retry_time before replacing the previous attempt time.
+
+        Subtract the two saved timestamps so a late run of retry_failed()
+        does not lengthen the delay. Use the time of the active operation.
+        """
+        if self.unsubscribe_status is None:
+            previous = self.subscribe_attempt_time
+        else:
+            previous = self.unsubscribe_attempt_time
+        delay = timedelta(0)
+        if previous and self.next_retry_time:
+            delay = self.next_retry_time - previous
+
+        # A first 'verifying' response uses only WEBSUBSUB_VERIFY_WAIT_TIME.
+        # Keep any existing delay until verification succeeds. Retrying while
+        # still 'verifying' means the previous request timed out.
+        if status != 'verifying' or (self.unsubscribe_status or self.subscribe_status) == 'verifying':
+            delay = max(timedelta(seconds=RETRY_INTERVAL), delay * 2)
+        delay = min(delay, timedelta(days=1))
+        self.next_retry_time = attempted_at + delay if delay > timedelta(0) else None
+
+    def save_attempt(self, attempted_at: datetime, status: str) -> None:
+        """Save the request outcome and the earliest time for another attempt."""
+        # The worker loaded this subscription before sending the POST. While
+        # the request was in flight, the user may have cancelled or renewed
+        # the subscription. Even if both statuses still match, another attempt
+        # may have changed next_retry_time. pending.update() checks all three
+        # values in the UPDATE itself so a late response cannot overwrite
+        # those changes.
+        pending = Subscription.objects.filter(
+            pk=self.pk, subscribe_status=self.subscribe_status,
+            unsubscribe_status=self.unsubscribe_status, next_retry_time=self.next_retry_time
+        )
+        self.schedule_retry(attempted_at, status)
+
+        if self.unsubscribe_status is None:
+            self.subscribe_status = status
+            self.subscribe_attempt_time = attempted_at
+        else:
+            self.unsubscribe_status = status
+            self.unsubscribe_attempt_time = attempted_at
+
+        pending.update(
+            callback_url=self.callback_url,
+            subscribe_status=self.subscribe_status,
+            unsubscribe_status=self.unsubscribe_status,
+            subscribe_attempt_time=self.subscribe_attempt_time,
+            unsubscribe_attempt_time=self.unsubscribe_attempt_time,
+            connerror_count=self.connerror_count,
+            huberror_count=self.huberror_count,
+            verifytimeout_count=self.verifytimeout_count,
+            next_retry_time=self.next_retry_time
+        )
+
     @classmethod
     def create(cls, topic, urlname, hub=None, static=False):
         from . import tasks
@@ -83,6 +175,7 @@ class Subscription(Model):
         self.huberror_count = 0
         self.verifyerror_count = 0
         self.verifytimeout_count = 0
+        self.next_retry_time = None
         self.subscribe_status = 'requesting'
         self.subscribe_attempt_time = None
         self.save()
@@ -99,6 +192,7 @@ class Subscription(Model):
         self.huberror_count = 0
         self.verifyerror_count = 0
         self.verifytimeout_count = 0
+        self.next_retry_time = None
         self.unsubscribe_status = 'requesting'
         self.unsubscribe_attempt_time = None
         self.save()

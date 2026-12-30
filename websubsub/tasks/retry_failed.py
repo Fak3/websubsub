@@ -25,17 +25,19 @@ def retry_failed():
     """
     This task should be scheduled to launch periodically
     """
+    current = now()
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
+    due = Q(next_retry_time__isnull=True) | Q(next_retry_time__lte=current)
+    ready = Subscription.objects.filter(due)
 
     #-----------------
     # Subscribe errors
     #-----------------
     verify_timeout = Q(**{
-        'subscribe_attempt_time__lt': now() - waittime,
         'subscribe_status': 'verifying',
         # TODO: split this setting for error/timeout counters?
         'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
-    })
+    }) & (Q(subscribe_attempt_time__isnull=True) | Q(subscribe_attempt_time__lte=current - waittime))
     connerror = Q(**{
         'subscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
@@ -63,25 +65,24 @@ def retry_failed():
                 f'times. Increase settings.WEBSUBSUB_MAX_CONNECT_RETRIES to allow more '
                 f'attempts. Or reset retry counters with `./manage.py websub_reset_counters`.'
             )
-            
+
     errors = verify_timeout | connerror | huberror | verifyerror
 
     # Exclude explicitly unsubscribed
-    tosubscribe = Subscription.objects.filter(errors & Q(unsubscribe_status__isnull=True))
+    tosubscribe = ready.filter(errors & Q(unsubscribe_status__isnull=True))
 
     logger.debug(f'{tosubscribe.count()} subscriptions to retry subscribe.')
     for ssn in tosubscribe:
-        subscribe.delay(pk=ssn.pk)
+        subscribe.delay(pk=ssn.pk, retry=True)
 
     #------------------
     # Unubscribe errors
     #------------------
     verify_timeout = Q(**{
-        'unsubscribe_attempt_time__lt': now() - waittime,
         'unsubscribe_status': 'verifying',
         # TODO: split this setting for error/timeout counters?
         'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
-    })
+    }) & (Q(unsubscribe_attempt_time__isnull=True) | Q(unsubscribe_attempt_time__lte=current - waittime))
     connerror = Q(**{
         'unsubscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
@@ -97,9 +98,8 @@ def retry_failed():
     })
 
     errors = verify_timeout | connerror | huberror | verifyerror
-    
-    tounsubscribe = Subscription.objects.filter(errors)
+
+    tounsubscribe = ready.filter(errors)
     logger.debug(f'{tounsubscribe.count()} subscriptions to retry unsubscribe.')
     for ssn in tounsubscribe:
-        unsubscribe.delay(pk=ssn.pk)
-
+        unsubscribe.delay(pk=ssn.pk, retry=True)
