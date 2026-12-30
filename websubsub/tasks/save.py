@@ -52,11 +52,17 @@ def save(*, pk, **kwargs):
     if status == 'verifyerror':
         if (ssn.unsubscribe_status or ssn.subscribe_status) in ('verified', 'denied'):
             return
-        ssn.schedule_retry(now())
-        kwargs.update(next_retry_time=ssn.next_retry_time, retry_delay=ssn.retry_delay,
-                      retry_queued_at=None)
+        # A malformed callback ends the attempt. Use the same time for both
+        # timestamps so the next delay excludes time spent waiting for the hub.
+        failed_at = now()
+        ssn.schedule_retry(failed_at, status)
+        kwargs['next_retry_time'] = ssn.next_retry_time
+        if ssn.unsubscribe_status is None:
+            kwargs['subscribe_attempt_time'] = failed_at
+        else:
+            kwargs['unsubscribe_attempt_time'] = failed_at
     elif status in ('verified', 'denied'):
-        kwargs.update(next_retry_time=None, retry_delay=0, retry_queued_at=None)
+        kwargs['next_retry_time'] = None
 
     Subscription.objects.filter(pk=pk, unsubscribe_status=ssn.unsubscribe_status).update(**kwargs)
     if kwargs.get('subscribe_status') == 'verified':

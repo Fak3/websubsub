@@ -115,8 +115,6 @@ class Command(BaseCommand):
                 verifytimeout_count = 0,
                 verifyerror_count = 0,
                 next_retry_time = None,
-                retry_delay = 0,
-                retry_queued_at = None,
                 subscribe_attempt_time = None,
                 unsubscribe_attempt_time = None
             )
@@ -128,7 +126,7 @@ class Command(BaseCommand):
                     f'explicitly unsubscribed, forcing resubscribe.'
                 )
                 ssn.update(unsubscribe_status=None, subscribe_status='requesting',
-                           retry_queued_at=None, next_retry_time=None)
+                           next_retry_time=None)
                 if not kwargs['reset_counters']:
                     # If --reset-counters is false, we have not reset counters above, so 
                     # we must do it now to ensure force resubscribe.
@@ -138,7 +136,6 @@ class Command(BaseCommand):
                         huberror_count = 0,
                         verifytimeout_count = 0,
                         verifyerror_count = 0,
-                        retry_delay = 0,
                         subscribe_attempt_time = None,
                         unsubscribe_attempt_time = None
                     )
@@ -157,6 +154,8 @@ class Command(BaseCommand):
             print(f'Subscription {ssn.pk} is waiting to retry at {ssn.next_retry_time}.')
             return ssn
 
+        # A due retry still needs its previous deadline to calculate the next delay.
+        deadline = None if kwargs['force'] else ssn.next_retry_time
         if not ssn.callback_url == newurl:
             print(
                 f'It looks like you have changed urls recently. Static subscription '
@@ -165,7 +164,7 @@ class Command(BaseCommand):
                 f'{ssn.callback_url}, but now this urlname resolves to {newurl}. '
                 f'Scheduling to resubscribe with new callback_url.'
             )
-            ssn.update(subscribe_status='requesting', next_retry_time=None, retry_queued_at=None)
+            ssn.update(subscribe_status='requesting', next_retry_time=deadline)
             subscribe.delay(pk=ssn.pk)
             return ssn
         
@@ -176,7 +175,7 @@ class Command(BaseCommand):
             )
             return ssn
             
-        ssn.update(subscribe_status='requesting', next_retry_time=None, retry_queued_at=None)
+        ssn.update(subscribe_status='requesting', next_retry_time=deadline)
         subscribe.delay(pk=ssn.pk)
         print(
             f'Static subscription {ssn.pk} with \n'

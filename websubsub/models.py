@@ -13,8 +13,7 @@ from django.urls import reverse
 logger = logging.getLogger('websubsub.models')
 
 # schedule_retry() uses this as the initial delay after a failure.
-# retry_failed() also allows this much time for a queued task to run
-# before it can queue another retry for the same subscription.
+# Each subsequent failure doubles this interval up to one day.
 RETRY_INTERVAL = 600  # seconds
 
 
@@ -66,22 +65,6 @@ class Subscription(Model):
         help_text='Workers skip requests for this subscription until this time.'
     )
 
-    # schedule_retry() doubles the previous delay after each failure and uses
-    # it to calculate next_retry_time. Successful verification and explicit
-    # subscribe() or unsubscribe() calls reset the delay to zero.
-    retry_delay = IntegerField(
-        default=0, null=True, blank=True,
-        help_text='The delay in seconds used to calculate the next retry time.'
-    )
-
-    # retry_failed() sets this timestamp before queuing a task so concurrent
-    # runs do not queue the same retry. save_attempt() clears it after the
-    # request, and tasks.save clears it when a callback supersedes the retry.
-    retry_queued_at = DateTimeField(
-        null=True, blank=True,
-        help_text='The time the scheduler reserved this subscription for a retry.'
-    )
-
     def defer_request(self, current: datetime, retry: bool) -> bool:
         """
         Return True if the worker should skip this request to the hub.
@@ -89,8 +72,8 @@ class Subscription(Model):
         The subscribe and unsubscribe tasks call this after loading the
         subscription and checking which operation is still active. A retry
         queued by retry_failed() can be obsolete by the time the worker runs.
-        For example, a callback can change 'verifying' to 'verified' and clear
-        retry_queued_at. A retry with no such timestamp must stop here.
+        For example, a callback can change 'verifying' to 'verified' or
+        'denied', or an explicit request can reset the status to 'requesting'.
 
         All requests, including those started outside retry_failed(), must
         respect next_retry_time. For example, a second task may start after
@@ -100,14 +83,33 @@ class Subscription(Model):
         A future per-hub rate limit could be checked here without changing
         the retry schedule of individual subscriptions.
         """
-        if retry and self.retry_queued_at is None:
+        status = self.unsubscribe_status or self.subscribe_status
+        if retry and status not in ('connerror', 'huberror', 'verifyerror', 'verifying'):
             return True
         return self.next_retry_time is not None and current < self.next_retry_time
 
-    def schedule_retry(self, attempted_at: datetime) -> None:
-        """Double the delay after a failure, starting at ten minutes and capping it at a day."""
-        self.retry_delay = min(86400, max(RETRY_INTERVAL, (self.retry_delay or 0) * 2))
-        self.next_retry_time = attempted_at + timedelta(seconds=self.retry_delay)
+    def schedule_retry(self, attempted_at: datetime, status: str) -> None:
+        """
+        Set next_retry_time before replacing the previous attempt time.
+
+        Subtract the two saved timestamps so a late run of retry_failed()
+        does not lengthen the delay. Use the time of the active operation.
+        """
+        if self.unsubscribe_status is None:
+            previous = self.subscribe_attempt_time
+        else:
+            previous = self.unsubscribe_attempt_time
+        delay = timedelta(0)
+        if previous and self.next_retry_time:
+            delay = self.next_retry_time - previous
+
+        # A first 'verifying' response uses only WEBSUBSUB_VERIFY_WAIT_TIME.
+        # Keep any existing delay until verification succeeds. Retrying while
+        # still 'verifying' means the previous request timed out.
+        if status != 'verifying' or (self.unsubscribe_status or self.subscribe_status) == 'verifying':
+            delay = max(timedelta(seconds=RETRY_INTERVAL), delay * 2)
+        delay = min(delay, timedelta(days=1))
+        self.next_retry_time = attempted_at + delay if delay > timedelta(0) else None
 
     def save_attempt(self, attempted_at: datetime, status: str) -> None:
         """Save the request outcome and the earliest time for another attempt."""
@@ -121,14 +123,7 @@ class Subscription(Model):
             pk=self.pk, subscribe_status=self.subscribe_status,
             unsubscribe_status=self.unsubscribe_status, next_retry_time=self.next_retry_time
         )
-        # The first accepted request uses the verification wait alone. Another
-        # attempt while still verifying means the previous one timed out.
-        if status != 'verifying' or (self.unsubscribe_status or self.subscribe_status) == 'verifying':
-            self.schedule_retry(attempted_at)
-        elif self.retry_delay:
-            self.next_retry_time = attempted_at + timedelta(seconds=self.retry_delay)
-        else:
-            self.next_retry_time = None
+        self.schedule_retry(attempted_at, status)
 
         if self.unsubscribe_status is None:
             self.subscribe_status = status
@@ -146,8 +141,6 @@ class Subscription(Model):
             connerror_count=self.connerror_count,
             huberror_count=self.huberror_count,
             verifytimeout_count=self.verifytimeout_count,
-            retry_delay=self.retry_delay,
-            retry_queued_at=None,
             next_retry_time=self.next_retry_time
         )
 
@@ -183,8 +176,6 @@ class Subscription(Model):
         self.verifyerror_count = 0
         self.verifytimeout_count = 0
         self.next_retry_time = None
-        self.retry_delay = 0
-        self.retry_queued_at = None
         self.subscribe_status = 'requesting'
         self.subscribe_attempt_time = None
         self.save()
@@ -202,8 +193,6 @@ class Subscription(Model):
         self.verifyerror_count = 0
         self.verifytimeout_count = 0
         self.next_retry_time = None
-        self.retry_delay = 0
-        self.retry_queued_at = None
         self.unsubscribe_status = 'requesting'
         self.unsubscribe_attempt_time = None
         self.save()

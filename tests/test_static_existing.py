@@ -57,8 +57,6 @@ class StaticSubscriptionExistingTest(BaseTestCase):
                 'huberror_count': 0,
                 'lease_expiration_time': None,
                 'next_retry_time': None,
-                'retry_delay': 0,
-                'retry_queued_at': None,
                 'subscribe_attempt_time': ANY,
                 'subscribe_status': 'verifying',
                 'time_created': ANY,
