@@ -25,16 +25,17 @@ def retry_failed():
     """
     This task should be scheduled to launch periodically
     """
-    cutoff = now() - timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
+    waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
+    # Use one timestamp so a retry cannot be queued without counting its timeout.
+    started_at = now()
 
-    # Count timed-out attempts before deciding which ones to retry.
     Subscription.objects.filter(
         Q(**{
-            'subscribe_attempt_time__lt': cutoff,
+            'subscribe_attempt_time__lt': started_at - waittime,
             'subscribe_status': 'verifying',
             'unsubscribe_status__isnull': True
         }) | Q(**{
-            'unsubscribe_attempt_time__lt': cutoff,
+            'unsubscribe_attempt_time__lt': started_at - waittime,
             'unsubscribe_status': 'verifying'
         }),
         verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES
@@ -44,7 +45,7 @@ def retry_failed():
     # Subscribe errors
     #-----------------
     verify_timeout = Q(**{
-        'subscribe_attempt_time__lt': cutoff,
+        'subscribe_attempt_time__lt': started_at - waittime,
         'subscribe_status': 'verifying',
         # TODO: split this setting for error/timeout counters?
         'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
@@ -90,7 +91,7 @@ def retry_failed():
     # Unubscribe errors
     #------------------
     verify_timeout = Q(**{
-        'unsubscribe_attempt_time__lt': cutoff,
+        'unsubscribe_attempt_time__lt': started_at - waittime,
         'unsubscribe_status': 'verifying',
         # TODO: split this setting for error/timeout counters?
         'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
