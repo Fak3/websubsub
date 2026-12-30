@@ -27,6 +27,7 @@ def retry_failed():
     """
     waittime = timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
 
+    # Increase verifytimeout_count for tasks stuck in verifying state
     Subscription.objects.filter(
         Q(**{
             'subscribe_attempt_time__lt': now() - waittime,
