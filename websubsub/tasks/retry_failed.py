@@ -5,7 +5,6 @@ from uuid import uuid4
 
 from celery import shared_task
 from django.conf import settings
-from django.db import transaction
 from django.db.models import F, Q
 from django.urls import reverse
 from django.utils.timezone import now
@@ -27,29 +26,29 @@ def retry_failed():
     This task should be scheduled to launch periodically
     """
     cutoff = now() - timedelta(seconds=settings.WEBSUBSUB_VERIFY_WAIT_TIME)
-    subscribe_timeout = Q(**{
-        'subscribe_attempt_time__lt': cutoff,
-        'subscribe_status': 'verifying',
-        'unsubscribe_status__isnull': True
-    })
-    unsubscribe_timeout = Q(**{
-        'unsubscribe_attempt_time__lt': cutoff,
-        'unsubscribe_status': 'verifying'
-    })
-    timed_out = Subscription.objects.filter(
-        subscribe_timeout | unsubscribe_timeout,
-        verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES
-    )
 
-    # Check the limit before counting so the last allowed retry is still queued.
-    with transaction.atomic():
-        retry_ids = list(timed_out.select_for_update().values_list('pk', flat=True))
-        timed_out.filter(pk__in=retry_ids).update(verifytimeout_count=F('verifytimeout_count') + 1)
+    # Count timed-out attempts before deciding which ones to retry.
+    Subscription.objects.filter(
+        Q(**{
+            'subscribe_attempt_time__lt': cutoff,
+            'subscribe_status': 'verifying',
+            'unsubscribe_status__isnull': True
+        }) | Q(**{
+            'unsubscribe_attempt_time__lt': cutoff,
+            'unsubscribe_status': 'verifying'
+        }),
+        verifytimeout_count__lt=settings.WEBSUBSUB_MAX_VERIFY_RETRIES
+    ).update(verifytimeout_count=F('verifytimeout_count') + 1)
 
     #-----------------
     # Subscribe errors
     #-----------------
-    verify_timeout = subscribe_timeout & Q(pk__in=retry_ids)
+    verify_timeout = Q(**{
+        'subscribe_attempt_time__lt': cutoff,
+        'subscribe_status': 'verifying',
+        # TODO: split this setting for error/timeout counters?
+        'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
+    })
     connerror = Q(**{
         'subscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
@@ -90,7 +89,12 @@ def retry_failed():
     #------------------
     # Unubscribe errors
     #------------------
-    verify_timeout = unsubscribe_timeout & Q(pk__in=retry_ids)
+    verify_timeout = Q(**{
+        'unsubscribe_attempt_time__lt': cutoff,
+        'unsubscribe_status': 'verifying',
+        # TODO: split this setting for error/timeout counters?
+        'verifytimeout_count__lt': settings.WEBSUBSUB_MAX_VERIFY_RETRIES
+    })
     connerror = Q(**{
         'unsubscribe_status': 'connerror',
         'connerror_count__lt': settings.WEBSUBSUB_MAX_CONNECT_RETRIES
